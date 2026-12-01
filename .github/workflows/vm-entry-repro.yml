@@ -1,0 +1,108 @@
+# Temporary. Whether a GitHub-hosted runner fails VM entries when many QEMU/KVM guests are alive
+# together. Nothing of this repository is used: the job checks nothing out. It is a matrix of
+# copies because a workflow cannot choose the cloud a hosted job lands on.
+name: vm-entry-repro
+
+on:
+  push:
+    branches: ["diag/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - name: host
+        run: |
+          nproc
+          free -m | sed -n 2p
+          uname -r
+          sudo dmidecode -s system-product-name || true
+          lscpu | grep -E 'Model name|Hypervisor vendor|Virtualization' || true
+
+      # kvm_intel writes a record to the kernel log for each failed VM entry with this on. An AMD
+      # runner has no kvm_intel and is left alone.
+      - name: kvm
+        run: |
+          if [ -d /sys/module/kvm_intel ]; then
+            echo 1 | sudo tee /sys/module/kvm_intel/parameters/dump_invalid_vmcs > /dev/null
+            sudo grep -H . /sys/module/kvm_intel/parameters/dump_invalid_vmcs /sys/module/kvm_intel/parameters/nested
+          else
+            echo "kvm: no kvm_intel"
+          fi
+          sudo chmod 666 /dev/kvm
+          ls -la /dev/kvm
+
+      # One guest for every runner: Alpine's netboot kernel and an initramfs of a static busybox
+      # whose init wakes four loops ten times a second.
+      - name: guest
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends qemu-system-x86 busybox-static cpio
+          qemu-system-x86_64 --version | head -1
+          curl -fsSL --retry 3 -o vmlinuz https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/netboot/vmlinuz-virt
+          sha256sum vmlinuz
+          mkdir -p initramfs/bin
+          cp "$(command -v busybox)" initramfs/bin/busybox
+          initramfs/bin/busybox usleep 1
+          cat > initramfs/init <<'EOF'
+          #!/bin/busybox sh
+          echo guest-up
+          for n in 1 2 3 4; do
+            while :; do /bin/busybox usleep 100000; done &
+          done
+          wait
+          EOF
+          chmod +x initramfs/init
+          (cd initramfs && find . | cpio -o -H newc | gzip) > initramfs.cpio.gz
+          # One guest alone must come up, or the counts below mean nothing.
+          timeout 30 qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 1024 -nodefaults -no-user-config \
+            -display none -monitor none -no-reboot -kernel vmlinuz -initrd initramfs.cpio.gz \
+            -append "console=ttyS0 quiet" -serial file:smoke.serial 2> smoke.err || true
+          head -5 smoke.serial || true
+          head -5 smoke.err || true
+          grep -q guest-up smoke.serial
+
+      - name: guests alive together
+        run: |
+          phase() {
+            vms=$1; smp=$2; secs=$3; dir="phase-${vms}x${smp}"
+            mkdir -p "$dir"
+            sudo dmesg -C
+            for i in $(seq "$vms"); do
+              qemu-system-x86_64 -accel kvm -cpu host -smp "$smp" -m 1024 -nodefaults -no-user-config \
+                -display none -monitor none -no-reboot -kernel vmlinuz -initrd initramfs.cpio.gz \
+                -append "console=ttyS0 quiet" -serial "file:$dir/vm-$i.serial" 2> "$dir/vm-$i.err" &
+            done
+            sleep "$secs"
+            up=$(grep -l guest-up "$dir"/vm-*.serial 2>/dev/null | wc -l)
+            failed=$(grep -l 'KVM: entry failed' "$dir"/vm-*.err 2>/dev/null | wc -l)
+            running=$(jobs -pr | wc -l)
+            kill $(jobs -p) 2>/dev/null || true
+            wait 2>/dev/null || true
+            sudo dmesg -c > "$dir/dmesg.txt"
+            records=$(grep -c 'last attempted VM-entry' "$dir/dmesg.txt" || true)
+            echo "phase: $vms guests of $smp vCPUs for ${secs}s: up $up, QEMU still running $running, QEMU with 'KVM: entry failed' $failed, kernel VM-entry failure records $records"
+            grep -h 'KVM: entry failed' "$dir"/vm-*.err | sort | uniq -c || true
+            grep -o 'VM-entry on CPU [0-9]*' "$dir/dmesg.txt" | sort | uniq -c || true
+          }
+          phase 4 4 60
+          phase 40 4 90
+          phase 64 1 90
+          phase 8 8 90
+          phase 4 4 60
+
+      - name: one failed entry, as QEMU and the kernel printed it
+        if: always()
+        run: |
+          f=$(grep -l 'KVM: entry failed' phase-*/vm-*.err 2>/dev/null | head -1 || true)
+          if [ -n "$f" ]; then echo "$f"; head -40 "$f"; else echo "no QEMU process printed 'KVM: entry failed'"; fi
+          d=$(grep -l 'last attempted VM-entry' phase-*/dmesg.txt 2>/dev/null | head -1 || true)
+          if [ -n "$d" ]; then grep -m1 -A 60 'last attempted VM-entry' "$d"; else echo "no kernel record"; fi
